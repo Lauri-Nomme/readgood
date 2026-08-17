@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""readgood - small self-contained CLI for Goodreads reading progress.
+
+Lets you:
+  * list the books on your currently-reading shelf together with the
+    recorded reading progress percentage
+  * update the progress percentage of a currently-reading book by title
+
+It drives the same private endpoints the Goodreads web app uses, so you need
+your browser session cookie and CSRF token. See README.md for how to get them.
+
+Python 3 standard library only; no third-party dependencies.
+"""
+
+import argparse
+import html as html_mod
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = "https://www.goodreads.com"
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
+)
+PER_PAGE = 100
+MAX_SHELF_PAGES = 5
+REQUEST_GAP = 0.8
+CONFIG_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "readgood",
+    "config.json",
+)
+
+
+# ---------------------------------------------------------------- config ---
+
+def load_config():
+    cfg = {}
+    for path in (os.environ.get("READGOOD_CONFIG"), CONFIG_PATH):
+        if path and os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                cfg.update(json.load(fh))
+            break
+    for env_key, cfg_key in (
+        ("GOODREADS_COOKIE", "cookie"),
+        ("GOODREADS_CSRF_TOKEN", "csrf_token"),
+        ("GOODREADS_USER_ID", "user_id"),
+    ):
+        if os.environ.get(env_key):
+            cfg[cfg_key] = os.environ[env_key]
+    return cfg
+
+
+def write_config_template():
+    sample = {
+        "cookie": "PASTE the full Cookie header value here (from DevTools > Network, or a captured curl -b ...)",
+        "csrf_token": "PASTE the x-csrf-token header value here",
+        "user_id": "optional; auto-detected if omitted",
+    }
+    directory = os.path.dirname(CONFIG_PATH)
+    os.makedirs(directory, exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+        json.dump(sample, fh, indent=2)
+    return CONFIG_PATH
+
+
+# ------------------------------------------------------------------ http ---
+
+def _is_waf_challenge(html_str):
+    return "gokuProps" in html_str or "awsWaf" in html_str
+
+
+class Session:
+    """Authenticated session that retries WAF challenges and keeps cookies."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.extra_cookies = {}
+
+    def _cookie_header(self):
+        parts = []
+        if self.cfg.get("cookie"):
+            parts.append(self.cfg["cookie"])
+        for name, value in self.extra_cookies.items():
+            parts.append(f"{name}={value}")
+        return "; ".join(parts)
+
+    def _request(self, url, data, post):
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "Sec-CH-UA": '"Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"',
+            "Sec-CH-UA-Mobile": "?0",
+            "Sec-CH-UA-Platform": '"Linux"',
+            "Sec-Fetch-Dest": "empty" if post else "document",
+            "Sec-Fetch-Mode": "cors" if post else "navigate",
+            "Sec-Fetch-Site": "same-origin" if post else "none",
+            "Accept": (
+                "*/*"
+                if data is not None
+                else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            ),
+        }
+        cookie = self._cookie_header()
+        if cookie:
+            headers["Cookie"] = cookie
+        if post:
+            headers.update(
+                {
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Origin": BASE,
+                    "Referer": BASE + "/",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "X-CSRF-Token": self.cfg.get("csrf_token") or "",
+                }
+            )
+        body = urllib.parse.urlencode(data).encode() if data is not None else None
+        req = urllib.request.Request(
+            url, data=body, headers=headers, method="POST" if post else "GET"
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(f"HTTP {exc.code} for {url}: {detail}")
+        with resp:
+            for value in resp.headers.get_all("Set-Cookie") or []:
+                name, _, rest = value.partition("=")
+                self.extra_cookies[name.strip()] = rest.split(";")[0].strip()
+            body = resp.read().decode("utf-8", "replace")
+            challenged = resp.status == 202 or (
+                resp.headers.get("x-amzn-waf-action") == "challenge"
+            )
+            return challenged, body
+
+    def fetch(self, url, data=None, post=False, retries=3):
+        """GET/POST, transparently retrying the AWS WAF JS challenge."""
+        for attempt in range(retries):
+            challenged, body = self._request(url, data, post)
+            if not challenged and not _is_waf_challenge(body):
+                return body
+            time.sleep(2.0 * (attempt + 1))
+        raise RuntimeError(
+            "blocked by Goodreads WAF challenge after "
+            f"{retries} attempts. Wait a few minutes and re-run, or refresh "
+            "your cookie string from a freshly loaded Goodreads page (it may "
+            "then include the aws-waf-token challenge cookie)"
+        )
+
+
+def check_error(html_str, ctx=""):
+    if "user/sign_in" in html_str and "You are being" in html_str:
+        raise RuntimeError(
+            f"{ctx}: session not accepted - cookies expired or missing"
+        )
+
+
+# ---------------------------------------------------------------- parsing ---
+
+def clean_text(text):
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_mod.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_widget(html_str):
+    """Books in the 'Currently Reading' widget on the homepage.
+
+    This is the only place Goodreads renders the progress percentage for
+    currently-reading books (book pages are behind a JS challenge).
+    """
+    start = html_str.find("ReactComponents.CurrentlyReading")
+    if start == -1:
+        return []
+    end = html_str.find("ReactComponents.Newsfeed", start)
+    section = html_str[start:end] if end != -1 else html_str[start:]
+
+    chunk_re = re.compile(
+        r'<div class="gr-mediaBox gr-book--medium'
+        r'.*?(?=<div class="gr-mediaBox gr-book--medium|$)',
+        re.S,
+    )
+    book_re = re.compile(r"/book/show/(\d+)")
+    title_re = re.compile(r"gr-book__titleLink[^>]*>\s*([^<]+)")
+    author_re = re.compile(r"gr-book__authorLink[^>]*>\s*([^<]+)")
+    pct_re = re.compile(r"Reading progress:\s*(\d+)\s*%")
+
+    books = []
+    for chunk in chunk_re.findall(section):
+        bm = book_re.search(chunk)
+        if not bm:
+            continue
+        tm = title_re.search(chunk)
+        am = author_re.search(chunk)
+        pm = pct_re.search(chunk)
+        books.append(
+            {
+                "book_id": int(bm.group(1)),
+                "title": clean_text(tm.group(1)) if tm else None,
+                "author": clean_text(am.group(1)) if am else None,
+                "percent": int(pm.group(1)) if pm else None,
+            }
+        )
+    return books
+
+
+def parse_shelf(html_str):
+    """Books on the currently-reading shelf page (full titles, no percent)."""
+    row_re = re.compile(
+        r'<tr[^>]*class="bookalike review"[^>]*>.*?</tr>', re.S
+    )
+    title_re = re.compile(
+        r'<td class="field title">.*?<a[^>]*href="/book/show/(\d+)[^"]*"[^>]*>(.*?)</a>',
+        re.S,
+    )
+    author_re = re.compile(r'<a[^>]*href="/author/show/\d+[^"]*"[^>]*>(.*?)</a>', re.S)
+
+    books = []
+    for row in row_re.findall(html_str):
+        tm = title_re.search(row)
+        if not tm:
+            continue
+        am = author_re.search(row)
+        books.append(
+            {
+                "book_id": int(tm.group(1)),
+                "title": clean_text(tm.group(2)),
+                "author": clean_text(am.group(1)) if am else None,
+            }
+        )
+    return books
+
+
+def derive_user_id(html_str):
+    m = re.search(r"/review/list/(\d+)", html_str)
+    if m:
+        return m.group(1)
+    m = re.search(r"/user/show/(\d+)", html_str)
+    return m.group(1) if m else None
+
+
+# --------------------------------------------------------------- commands ---
+
+def currently_reading(sess):
+    cfg = sess.cfg
+    home = sess.fetch(BASE + "/")
+    check_error(home, "homepage")
+    widget = parse_widget(home)
+
+    user_id = cfg.get("user_id")
+    if user_id:
+        user_id = re.match(r"\d+", str(user_id))
+        user_id = user_id.group(0) if user_id else None
+    if not user_id:
+        user_id = derive_user_id(home)
+    if not user_id:
+        raise RuntimeError(
+            "could not determine your Goodreads user id; set GOODREADS_USER_ID "
+            "or 'user_id' in the config file"
+        )
+
+    shelf_books = []
+    for page in range(1, MAX_SHELF_PAGES + 1):
+        time.sleep(REQUEST_GAP)
+        url = (
+            BASE
+            + f"/review/list/{user_id}?shelf=currently-reading"
+            + f"&per_page={PER_PAGE}&page={page}"
+        )
+        html_str = sess.fetch(url)
+        check_error(html_str, "shelf")
+        rows = parse_shelf(html_str)
+        shelf_books.extend(rows)
+        if len(rows) < PER_PAGE:
+            break
+
+    percent_by_id = {b["book_id"]: b["percent"] for b in widget}
+    seen = set()
+    merged = []
+    for book in shelf_books:
+        book["percent"] = percent_by_id.get(book["book_id"])
+        seen.add(book["book_id"])
+        merged.append(book)
+    for w in widget:  # widget-only books (e.g. not yet on the parsed shelf)
+        if w["book_id"] not in seen:
+            w["percent"] = w.get("percent")
+            merged.append(w)
+    return merged
+
+
+def update_progress(sess, book_id, percent):
+    time.sleep(REQUEST_GAP)
+    data = {
+        "user_status[book_id]": str(book_id),
+        "user_status[body]": "",
+        "user_status[percent]": str(percent),
+    }
+    resp = sess.fetch(BASE + "/user_status.json", data=data, post=True)
+    check_error(resp, "update")
+    return resp
+
+
+def parse_percent(value):
+    value = str(value).strip().rstrip("%").strip()
+    if not value.isdigit():
+        raise ValueError(f"not a valid percentage: {value!r}")
+    percent = int(value)
+    if not 0 <= percent <= 100:
+        raise ValueError("percentage must be between 0 and 100")
+    return percent
+
+
+def cmd_list(sess, as_json):
+    books = currently_reading(sess)
+    if as_json:
+        print(json.dumps(books, ensure_ascii=False, indent=2))
+        return
+    if not books:
+        print("no books on your currently-reading shelf")
+        return
+    known = sum(1 for b in books if b["percent"] is not None)
+    if known == 0:
+        print(
+            "note: no progress percentages found on the homepage widget "
+            "(only books you have updated show one)"
+        )
+    title_w = max(len(b["title"] or "") for b in books)
+    author_w = max(len(b["author"] or "") for b in books)
+    for b in books:
+        pct = f"{b['percent']:3d}%" if b["percent"] is not None else "  -"
+        print(
+            f"{pct}  {b['title'] or '':{title_w}}  "
+            f"{b['author'] or '':{author_w}}  [id {b['book_id']}]"
+        )
+
+
+def cmd_set(sess, fragment, percent_value, yes):
+    percent = parse_percent(percent_value)
+    books = currently_reading(sess)
+    if not books:
+        sys.exit("no books on your currently-reading shelf")
+
+    frag = fragment.casefold().strip()
+    matches = []
+    if frag.isdigit():
+        matches = [b for b in books if str(b["book_id"]) == frag]
+    else:
+        for b in books:
+            title = (b["title"] or "").casefold()
+            author = (b["author"] or "").casefold()
+            if frag in title or frag in author:
+                matches.append(b)
+
+    if not matches:
+        print(f"no currently-reading book matches {fragment!r}")
+        print("currently reading:")
+        for b in books:
+            print(f"  - {b['title']}  (id {b['book_id']})")
+        sys.exit(1)
+
+    if len(matches) > 1 and not yes:
+        print(f"multiple books match {fragment!r}:")
+        for b in matches:
+            print(f"  - {b['title']}  by {b['author']}  (id {b['book_id']})")
+        sys.exit(
+            "refine the fragment, or use -y to update the first match"
+        )
+
+    book = matches[0]
+    resp = update_progress(sess, book["book_id"], percent)
+    try:
+        parsed = json.loads(resp)
+        pos = parsed.get("currentPosition")
+        ptype = parsed.get("positionType")
+        final = parsed.get("finalPosition")
+        extra = f" -> {pos} {ptype} (final {final})" if pos is not None else ""
+    except ValueError:
+        extra = ""
+    print(f"updated {book['title']!r} to {percent}%{extra}")
+
+
+def cmd_config(cfg, write):
+    if write:
+        path = write_config_template()
+        print(f"wrote config template to {path}")
+        print("edit it and fill in your cookie / CSRF token")
+        return
+    cookie = cfg.get("cookie") or ""
+    mask = cookie[:18] + "..." if len(cookie) > 24 else "(not set)"
+    print("config file:", CONFIG_PATH)
+    print("cookie:", mask)
+    print("csrf_token:", (cfg.get("csrf_token") or "(not set)")[:12] + "...")
+    print("user_id:", cfg.get("user_id") or "(auto-detect)")
+    if not cfg.get("cookie"):
+        print()
+        print("no cookie configured - run 'readgood config --write' to create a")
+        print(f"template at {CONFIG_PATH}, or set GOODREADS_COOKIE / "
+              "GOODREADS_CSRF_TOKEN env vars")
+
+
+# ------------------------------------------------------------------ main ---
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="readgood",
+        description="Goodreads currently-reading progress CLI",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    p_list = sub.add_parser("list", help="list currently-reading books with %%")
+    p_list.add_argument("--json", action="store_true", help="emit JSON")
+
+    p_set = sub.add_parser(
+        "set", help="update progress %% of a currently-reading book"
+    )
+    p_set.add_argument("fragment", help="title (or author) fragment to match")
+    p_set.add_argument("percent", help="percentage 0-100 (a trailing %% is ok)")
+    p_set.add_argument(
+        "-y", "--yes", action="store_true",
+        help="update the first match without asking",
+    )
+
+    p_cfg = sub.add_parser("config", help="show config / write a template")
+    p_cfg.add_argument(
+        "--write", action="store_true",
+        help="write a config template and exit",
+    )
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    cfg = load_config()
+    sess = Session(cfg)
+    try:
+        if args.command == "list":
+            cmd_list(sess, args.json)
+        elif args.command == "set":
+            cmd_set(sess, args.fragment, args.percent, args.yes)
+        elif args.command == "config":
+            cmd_config(cfg, args.write)
+    except RuntimeError as exc:
+        sys.exit(f"error: {exc}")
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
