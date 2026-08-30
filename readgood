@@ -82,6 +82,7 @@ class Session:
     def __init__(self, cfg):
         self.cfg = cfg
         self.extra_cookies = {}
+        self.csrf_token = None
 
     def _cookie_header(self):
         parts = []
@@ -90,6 +91,13 @@ class Session:
         for name, value in self.extra_cookies.items():
             parts.append(f"{name}={value}")
         return "; ".join(parts)
+
+    def _capture_csrf(self, html_str):
+        """Remember the CSRF token any HTML response carries, so POSTs use a
+        fresh one instead of a stale config value."""
+        m = re.search(r'<meta name="csrf-token" content="([^"]+)"', html_str)
+        if m:
+            self.csrf_token = m.group(1)
 
     def _request(self, url, data, post):
         headers = {
@@ -119,7 +127,7 @@ class Session:
                     "Origin": BASE,
                     "Referer": BASE + "/",
                     "X-Requested-With": "XMLHttpRequest",
-                    "X-CSRF-Token": self.cfg.get("csrf_token") or "",
+                    "X-CSRF-Token": self.csrf_token or self.cfg.get("csrf_token") or "",
                 }
             )
         body = urllib.parse.urlencode(data).encode() if data is not None else None
@@ -136,6 +144,8 @@ class Session:
                 name, _, rest = value.partition("=")
                 self.extra_cookies[name.strip()] = rest.split(";")[0].strip()
             body = resp.read().decode("utf-8", "replace")
+            if not post:
+                self._capture_csrf(body)
             challenged = resp.status == 202 or (
                 resp.headers.get("x-amzn-waf-action") == "challenge"
             )
